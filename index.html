@@ -1,0 +1,269 @@
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Stencil Druck</title>
+<style>
+  body{font-family:-apple-system,sans-serif;margin:0;padding:16px;background:#eee;color:#111}
+  main{max-width:700px;margin:auto}
+  section{background:#fff;border-radius:12px;padding:12px;margin-bottom:12px}
+  button,select,input[type=number]{font-size:17px;padding:10px 14px;margin:4px 4px 4px 0;border-radius:8px;border:1px solid #999;background:#fff;color:#111}
+  button.haupt{background:#0a66c2;color:#fff;border:0;width:100%;font-size:20px}
+  button:disabled{opacity:.4}
+  input[type=range]{width:100%}
+  canvas{width:100%;border:1px solid #999;background:#fff;touch-action:none}
+  label{display:block;margin:6px 0}
+  [hidden]{display:none!important}
+  pre{font-size:12px;white-space:pre-wrap;max-height:180px;overflow:auto}
+</style>
+</head>
+<body>
+<main>
+<section>
+  <button id="verbinden">1. Drucker verbinden</button>
+  <button id="test" disabled>Kleiner Testdruck</button>
+  <div id="status">Nicht verbunden</div>
+</section>
+<section>
+  <label>2. Datei wählen <input id="datei" type="file" accept="image/*,application/pdf,.pdf,.svg,.heic"></label>
+  <label id="seitenFeld" hidden>PDF-Seite <input id="seite" type="number" min="1" value="1"></label>
+  <label>Breite in cm <input id="breite" type="number" min="1" max="60" step="0.1" value="15" inputmode="decimal"></label>
+  <button id="mitte">Zentrieren</button>
+  <button id="drehen">Drehen 90°</button>
+  <label><input id="spiegeln" type="checkbox"> Spiegeln</label>
+  <label><input id="raster" type="checkbox"> Schattierungen rastern (für Fotos)</label>
+  <label>Schwelle (nach rechts = mehr Schwarz)<input id="schwelle" type="range" min="30" max="230" value="150"></label>
+  <div id="info">Motiv in der Vorschau mit dem Finger verschieben. Grau = nicht bedruckbar.</div>
+  <canvas id="vorschau" width="840" height="1188"></canvas>
+</section>
+<section>
+  <label>Druckstärke
+    <select id="staerke"><option value="1">Leicht</option><option value="5" selected>Mittel</option><option value="6">Dunkel</option></select>
+  </label>
+  <button id="drucken" class="haupt" disabled>3. Drucken</button>
+  <progress id="fortschritt" max="1" value="0" style="width:100%"></progress>
+</section>
+<section><b>Protokoll</b><pre id="log"></pre></section>
+</main>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+<script>
+// Protokoll nach der M08F-Referenz (CC BY-SA 4.0, Paul Bütof):
+// github.com/PassionateBytes/phomemo-driver
+// Für den TATTMUSE A887 noch NICHT bestätigt.
+const BREITE = 1680, HOEHE = 2253, PM = 8, OBEN = 10; // Punkte, Punkte, Punkte je mm, Rand in mm
+const DIENST = '0000ff00-0000-1000-8000-00805f9b34fb';
+const BLOCK = 180;
+const $ = id => document.getElementById(id);
+let geraet, schreiben, quelle, pdf, x = 0, y = OBEN, beschaeftigt = false, geplant = false, ladeNr = 0;
+
+const druckbild = document.createElement('canvas');
+druckbild.width = BREITE; druckbild.height = HOEHE;
+const ctx = druckbild.getContext('2d', {willReadFrequently: true});
+
+function log(t) { $('log').textContent += t + '\n'; }
+function status(t) { $('status').textContent = t; log(t); }
+function knoepfe() {
+  $('test').disabled = !schreiben || beschaeftigt;
+  $('drucken').disabled = !schreiben || !quelle || beschaeftigt;
+  $('verbinden').disabled = beschaeftigt;
+}
+
+// ---------- Bluetooth ----------
+$('verbinden').onclick = async () => {
+  if (!navigator.bluetooth) return status('Kein Web Bluetooth. Bitte in Bluefy öffnen.');
+  try {
+    schreiben = null; knoepfe();
+    geraet = await navigator.bluetooth.requestDevice({acceptAllDevices: true, optionalServices: [DIENST]});
+    geraet.addEventListener('gattserverdisconnected', () => { schreiben = null; knoepfe(); status('Verbindung getrennt'); });
+    status('Verbinde mit ' + (geraet.name || 'unbekannt') + ' ...');
+    const server = await geraet.gatt.connect();
+    const dienst = await server.getPrimaryService(DIENST);
+    const liste = await dienst.getCharacteristics();
+    liste.forEach(c => log('Kanal ' + c.uuid));
+    const finde = e => liste.find(c => c.uuid.toLowerCase().endsWith(e));
+    const melden = finde('ff01');
+    if (melden) {
+      await melden.startNotifications();
+      melden.addEventListener('characteristicvaluechanged', ev => {
+        const v = ev.target.value;
+        const hex = [...new Uint8Array(v.buffer, v.byteOffset, v.byteLength)].map(b => b.toString(16).padStart(2, '0')).join(' ');
+        log('Drucker meldet: ' + hex);
+      });
+    }
+    schreiben = finde('ff02');
+    status(schreiben ? 'Verbunden: ' + geraet.name : 'Druckkanal ff02 nicht gefunden');
+  } catch (e) { status('Fehler: ' + e.message); }
+  knoepfe();
+};
+
+async function sende(daten) {
+  for (let i = 0; i < daten.length; i += BLOCK) {
+    const teil = daten.slice(i, i + BLOCK);
+    if (schreiben.writeValueWithResponse) await schreiben.writeValueWithResponse(teil);
+    else await schreiben.writeValue(teil);
+    $('fortschritt').value = Math.min(1, (i + BLOCK) / daten.length);
+  }
+}
+
+// bits: gepackte Bildzeilen, 1 = schwarz
+function auftrag(bits, byteBreite, zeilen, staerke) {
+  const teile = [0x1b, 0x40, 0x1b, 0x4e, 0x04, staerke];
+  const koepfe = Math.ceil(zeilen / 255);
+  const out = new Uint8Array(teile.length + koepfe * 8 + bits.length + 3);
+  out.set(teile); let p = teile.length;
+  for (let z = 0; z < zeilen; z += 255) {
+    const h = Math.min(255, zeilen - z);
+    out.set([0x1d, 0x76, 0x30, 0, byteBreite & 255, byteBreite >> 8, h, 0], p); p += 8;
+    out.set(bits.subarray(z * byteBreite, (z + h) * byteBreite), p); p += h * byteBreite;
+  }
+  out.set([0x1b, 0x64, 20], p);
+  return out;
+}
+
+async function auftragSenden(daten) {
+  beschaeftigt = true; knoepfe();
+  try { status('Sende Daten ...'); await sende(daten); status('Daten gesendet. Bitte Ausdruck prüfen.'); }
+  catch (e) { status('Fehler beim Senden: ' + e.message + ' (Drucker ggf. neu starten)'); }
+  beschaeftigt = false; knoepfe();
+}
+
+// Testbild: 400 x 160 Punkte, Rahmen und Diagonale
+$('test').onclick = () => {
+  const bb = 50, h = 160, bits = new Uint8Array(bb * h);
+  const punkt = (px, py) => bits[py * bb + (px >> 3)] |= 128 >> (px % 8);
+  for (let py = 0; py < h; py++) for (let px = 0; px < 400; px++)
+    if (px < 4 || px >= 396 || py < 4 || py >= h - 4 || Math.abs(px - py * 2.5) < 3) punkt(px, py);
+  auftragSenden(auftrag(bits, bb, h, 5));
+};
+
+// ---------- Datei und Vorschau ----------
+$('datei').onchange = async () => {
+  const f = $('datei').files[0]; if (!f) return;
+  const nr = ++ladeNr;
+  quelle = null; pdf = null; $('seitenFeld').hidden = true; knoepfe(); zeichne();
+  try {
+    if (f.type === 'application/pdf' || /\.pdf$/i.test(f.name)) {
+      if (!window.pdfjsLib) throw new Error('PDF-Modul nicht geladen (Internet prüfen)');
+      pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+      const doc = await pdfjsLib.getDocument({data: await f.arrayBuffer(), isEvalSupported: false}).promise;
+      if (nr !== ladeNr) return;
+      pdf = doc; $('seitenFeld').hidden = false; $('seite').value = 1; $('seite').max = doc.numPages;
+      await ladeSeite(1);
+    } else {
+      const img = new Image(), url = URL.createObjectURL(f);
+      img.src = url;
+      try { await img.decode(); } finally { URL.revokeObjectURL(url); }
+      if (nr === ladeNr) uebernimm(img, img.naturalWidth, img.naturalHeight);
+    }
+  } catch (e) { status('Datei kann nicht gelesen werden: ' + e.message); }
+};
+
+async function ladeSeite(n) {
+  const nr = ++ladeNr;
+  quelle = null; knoepfe();
+  const s = await pdf.getPage(n), basis = s.getViewport({scale: 1});
+  const vp = s.getViewport({scale: 2400 / Math.max(basis.width, basis.height)});
+  const c = document.createElement('canvas'); c.width = vp.width; c.height = vp.height;
+  await s.render({canvasContext: c.getContext('2d'), viewport: vp}).promise;
+  if (nr !== ladeNr) return;
+  uebernimm(c, c.width, c.height);
+  // PDF-Seiten starten in Originalgröße (1 Punkt = 1/72 Zoll)
+  $('breite').value = (basis.width / 72 * 2.54).toFixed(1); zentriere();
+}
+$('seite').onchange = () => {
+  const n = Math.min(pdf.numPages, Math.max(1, parseInt($('seite').value) || 1));
+  $('seite').value = n; ladeSeite(n).catch(e => status(e.message));
+};
+
+function uebernimm(bild, w, h) {
+  const f = Math.min(1, 3000 / Math.max(w || 1000, h || 1000));
+  const c = document.createElement('canvas');
+  c.width = Math.round((w || 1000) * f); c.height = Math.round((h || 1000) * f);
+  const k = c.getContext('2d');
+  k.fillStyle = '#fff'; k.fillRect(0, 0, c.width, c.height); // Transparenz wird weiß
+  k.drawImage(bild, 0, 0, c.width, c.height);
+  quelle = c;
+  $('breite').value = Math.min(15, 26 * c.width / c.height).toFixed(1);
+  zentriere(); knoepfe();
+}
+
+const breiteMm = () => Math.max(10, (parseFloat(String($('breite').value).replace(',', '.')) || 1) * 10);
+const hoeheMm = () => quelle ? breiteMm() * quelle.height / quelle.width : 0;
+function zentriere() { x = (210 - breiteMm()) / 2; y = (297 - hoeheMm()) / 2; zeichne(); }
+
+function berechne() {
+  ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, BREITE, HOEHE);
+  if (!quelle) return;
+  const w = breiteMm() * PM, h = hoeheMm() * PM;
+  ctx.save();
+  ctx.translate(x * PM + w / 2, (y - OBEN) * PM + h / 2);
+  if ($('spiegeln').checked) ctx.scale(-1, 1);
+  ctx.drawImage(quelle, -w / 2, -h / 2, w, h);
+  ctx.restore();
+  const bild = ctx.getImageData(0, 0, BREITE, HOEHE), d = bild.data;
+  const grau = new Float32Array(BREITE * HOEHE);
+  for (let i = 0; i < grau.length; i++) grau[i] = .299 * d[i*4] + .587 * d[i*4+1] + .114 * d[i*4+2];
+  const fs = $('raster').checked, grenze = +$('schwelle').value;
+  for (let i = 0; i < grau.length; i++) {
+    const neu = grau[i] < grenze ? 0 : 255;
+    if (fs) { // Floyd-Steinberg
+      const f = grau[i] - neu, px = i % BREITE;
+      if (px < BREITE - 1) grau[i+1] += f * 7/16;
+      if (i + BREITE < grau.length) {
+        if (px > 0) grau[i+BREITE-1] += f * 3/16;
+        grau[i+BREITE] += f * 5/16;
+        if (px < BREITE - 1) grau[i+BREITE+1] += f / 16;
+      }
+    }
+    d[i*4] = d[i*4+1] = d[i*4+2] = neu; d[i*4+3] = 255;
+  }
+  ctx.putImageData(bild, 0, 0);
+}
+
+function zeichne() {
+  if (geplant) return; geplant = true;
+  requestAnimationFrame(() => {
+    geplant = false; berechne();
+    const v = $('vorschau').getContext('2d'); // 4 Pixel je mm
+    v.fillStyle = '#ccc'; v.fillRect(0, 0, 840, 1188);
+    v.drawImage(druckbild, 0, OBEN * 4, 840, HOEHE / 2);
+    if (quelle) {
+      const ab = x < 0 || y < OBEN || x + breiteMm() > 210.05 || y + hoeheMm() > OBEN + HOEHE / PM;
+      $('info').textContent = 'Größe: ' + (breiteMm()/10).toFixed(1) + ' × ' + (hoeheMm()/10).toFixed(1) + ' cm' +
+        (ab ? ' – ACHTUNG: Teile werden abgeschnitten!' : '');
+    }
+  });
+}
+['breite','spiegeln','raster','schwelle'].forEach(id => $(id).addEventListener('input', zeichne));
+$('mitte').onclick = zentriere;
+$('drehen').onclick = () => {
+  if (!quelle) return;
+  const c = document.createElement('canvas'); c.width = quelle.height; c.height = quelle.width;
+  const k = c.getContext('2d'); k.translate(c.width, 0); k.rotate(Math.PI / 2); k.drawImage(quelle, 0, 0);
+  const alteHoehe = hoeheMm(); quelle = c; $('breite').value = (alteHoehe / 10).toFixed(1); zentriere();
+};
+
+let zug;
+$('vorschau').onpointerdown = e => { zug = [e.clientX, e.clientY]; $('vorschau').setPointerCapture(e.pointerId); };
+$('vorschau').onpointermove = e => {
+  if (!zug || !quelle) return;
+  const mm = 210 / $('vorschau').clientWidth;
+  x += (e.clientX - zug[0]) * mm; y += (e.clientY - zug[1]) * mm;
+  zug = [e.clientX, e.clientY]; zeichne();
+};
+$('vorschau').onpointerup = $('vorschau').onpointercancel = () => zug = null;
+
+$('drucken').onclick = () => {
+  berechne();
+  const d = ctx.getImageData(0, 0, BREITE, HOEHE).data, bb = BREITE / 8;
+  const bits = new Uint8Array(bb * HOEHE); let letzte = -1;
+  for (let py = 0; py < HOEHE; py++) for (let px = 0; px < BREITE; px++)
+    if (d[(py * BREITE + px) * 4] < 128) { bits[py * bb + (px >> 3)] |= 128 >> (px % 8); letzte = py; }
+  if (letzte < 0) return status('Das Druckbild ist leer.');
+  auftragSenden(auftrag(bits.subarray(0, (letzte + 1) * bb), bb, letzte + 1, +$('staerke').value));
+};
+zeichne();
+</script>
+</body>
+</html>
