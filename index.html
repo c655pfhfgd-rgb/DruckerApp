@@ -2,27 +2,32 @@
 <html lang="de">
 <head>
 <meta charset="utf-8">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#121316">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Stencil Druck</title>
 <style>
-  body{font-family:-apple-system,sans-serif;margin:0;padding:16px;background:#eee;color:#111}
+  body{font-family:-apple-system,sans-serif;margin:0;padding:16px;background:#121316;color:#e8e8ea;color-scheme:dark}
   main{max-width:700px;margin:auto}
-  section{background:#fff;border-radius:12px;padding:12px;margin-bottom:12px}
-  button,select,input[type=number]{font-size:17px;padding:10px 14px;margin:4px 4px 4px 0;border-radius:8px;border:1px solid #999;background:#fff;color:#111}
+  section{background:#1e2024;border-radius:12px;padding:12px;margin-bottom:12px}
+  button,select,input[type=number]{font-size:17px;padding:10px 14px;margin:4px 4px 4px 0;border-radius:8px;border:1px solid #555;background:#2b2e34;color:#eee}
   button.haupt{background:#0a66c2;color:#fff;border:0;width:100%;font-size:20px}
   button:disabled{opacity:.4}
   input[type=range]{width:100%}
-  canvas{width:100%;border:1px solid #999;background:#fff;touch-action:none}
+  canvas{width:100%;border:1px solid #555;background:#333;touch-action:none}
   label{display:block;margin:6px 0}
   [hidden]{display:none!important}
+  #aus{position:fixed;inset:0;background:#121316;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;padding:24px;z-index:9}
   pre{font-size:12px;white-space:pre-wrap;max-height:180px;overflow:auto}
 </style>
 </head>
 <body>
+<div id="aus" hidden><h2>Programm beendet</h2><p>Der Drucker ist getrennt.<br>Du kannst Bluefy jetzt schließen.</p><button id="zurueck">Neu starten</button></div>
 <main>
 <section>
   <button id="verbinden">1. Drucker verbinden</button>
   <button id="test" disabled>Kleiner Testdruck</button>
+  <button id="ende">Programm beenden</button>
   <div id="status">Nicht verbunden</div>
 </section>
 <section>
@@ -226,7 +231,7 @@ function zeichne() {
   requestAnimationFrame(() => {
     geplant = false; berechne();
     const v = $('vorschau').getContext('2d'); // 4 Pixel je mm
-    v.fillStyle = '#ccc'; v.fillRect(0, 0, 840, 1188);
+    v.fillStyle = '#3a3d44'; v.fillRect(0, 0, 840, 1188);
     v.drawImage(druckbild, 0, OBEN * 4, 840, HOEHE / 2);
     if (quelle) {
       const ab = x < 0 || y < OBEN || x + breiteMm() > 210.05 || y + hoeheMm() > OBEN + HOEHE / PM;
@@ -263,6 +268,14 @@ $('drucken').onclick = () => {
   if (letzte < 0) return status('Das Druckbild ist leer.');
   auftragSenden(auftrag(bits.subarray(0, (letzte + 1) * bb), bb, letzte + 1, +$('staerke').value));
 };
+$('ende').onclick = () => {
+  if (beschaeftigt && !confirm('Es wird gerade gedruckt. Wirklich beenden?')) return;
+  try { if (geraet && geraet.gatt && geraet.gatt.connected) geraet.gatt.disconnect(); } catch (e) {}
+  schreiben = null; quelle = null; pdf = null; $('datei').value = ''; knoepfe();
+  $('aus').hidden = false;
+  try { window.close(); } catch (e) {}
+};
+$('zurueck').onclick = () => location.reload();
 zeichne();
 </script>
 </body>
