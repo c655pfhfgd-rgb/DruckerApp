@@ -47,6 +47,7 @@
   <label>Druckstärke
     <select id="staerke"><option value="1">Leicht</option><option value="5" selected>Mittel</option><option value="6">Dunkel</option></select>
   </label>
+  <label><input id="phomemo" type="checkbox"> Zusätzlich Phomemo-Dichtebefehl senden (zum Testen)</label>
   <button id="drucken" class="haupt" disabled>3. Drucken</button>
   <progress id="fortschritt" max="1" value="0" style="width:100%"></progress>
   <button id="stopp" hidden>Senden abbrechen</button>
@@ -160,6 +161,7 @@ $('abfrage').onclick = async () => {
 // bits: gepackte Bildzeilen, 1 = schwarz
 function auftrag(bits, byteBreite, zeilen, staerke) {
   const teile = [0x1b, 0x40, 0x1b, 0x4e, 0x04, staerke];
+  if ($('phomemo').checked) teile.push(0x1f, 0x11, 0x02, {1: 1, 5: 2, 6: 4}[staerke] || 2);
   const koepfe = Math.ceil(zeilen / 255);
   const out = new Uint8Array(teile.length + koepfe * 8 + bits.length + 3);
   out.set(teile); let p = teile.length;
@@ -184,8 +186,8 @@ $('test').onclick = () => {
   const bb = 50, h = 160, bits = new Uint8Array(bb * h);
   const punkt = (px, py) => bits[py * bb + (px >> 3)] |= 128 >> (px % 8);
   for (let py = 0; py < h; py++) for (let px = 0; px < 400; px++)
-    if (px < 4 || px >= 396 || py < 4 || py >= h - 4 || Math.abs(px - py * 2.5) < 3) punkt(px, py);
-  auftragSenden(auftrag(bits, bb, h, 5));
+    if (px < 4 || px >= 396 || py < 4 || py >= h - 4 || Math.abs(px - py * 2.5) < 3 || (px >= 220 && px < 380 && py >= 40 && py < 140)) punkt(px, py);
+  auftragSenden(auftrag(bits, bb, h, +$('staerke').value));
 };
 
 // ---------- Datei und Vorschau ----------
