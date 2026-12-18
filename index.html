@@ -27,6 +27,7 @@
 <section>
   <button id="verbinden">1. Drucker verbinden</button>
   <button id="test" disabled>Kleiner Testdruck</button>
+  <button id="abfrage" disabled>Drucker abfragen</button>
   <button id="ende">Programm beenden</button>
   <div id="status">Nicht verbunden</div>
 </section>
@@ -48,6 +49,7 @@
   </label>
   <button id="drucken" class="haupt" disabled>3. Drucken</button>
   <progress id="fortschritt" max="1" value="0" style="width:100%"></progress>
+  <button id="stopp" hidden>Senden abbrechen</button>
 </section>
 <section><b>Protokoll</b><pre id="log"></pre></section>
 </main>
@@ -70,11 +72,26 @@ function log(t) { $('log').textContent += t + '\n'; }
 function status(t) { $('status').textContent = t; log(t); }
 function knoepfe() {
   $('test').disabled = !schreiben || beschaeftigt;
+  $('abfrage').disabled = !schreiben || beschaeftigt;
   $('drucken').disabled = !schreiben || !quelle || beschaeftigt;
   $('verbinden').disabled = beschaeftigt;
 }
 
 // ---------- Bluetooth ----------
+function deute(b) {
+  const t = []; let i = 0;
+  while (i + 2 < b.length && b[i] === 0x1a) {
+    const k = b[i+1], v = b[i+2];
+    if (k === 5) t.push(v === 0x99 ? 'Deckel offen' : 'Deckel zu');
+    else if (k === 6) t.push(v === 0x89 ? 'Papier eingelegt' : 'kein Papier');
+    else if (k === 4) t.push('Akku ' + v + ' %');
+    else if (k === 0x0f) t.push('Druck fertig');
+    else if (k === 7 && i + 4 < b.length) { t.push('Firmware ' + b[i+2] + '.' + b[i+3] + '.' + b[i+4]); i += 2; }
+    i += 3;
+  }
+  return t.length ? '  →  ' + t.join(', ') : '';
+}
+let abbruch = false;
 $('verbinden').onclick = async () => {
   if (!navigator.bluetooth) return status('Kein Web Bluetooth. Bitte in Bluefy öffnen.');
   try {
@@ -93,7 +110,7 @@ $('verbinden').onclick = async () => {
       melden.addEventListener('characteristicvaluechanged', ev => {
         const v = ev.target.value;
         const hex = [...new Uint8Array(v.buffer, v.byteOffset, v.byteLength)].map(b => b.toString(16).padStart(2, '0')).join(' ');
-        log('Drucker meldet: ' + hex);
+        log('Drucker meldet: ' + hex + deute([...new Uint8Array(v.buffer, v.byteOffset, v.byteLength)]));
       });
     }
     schreiben = finde('ff02');
@@ -103,13 +120,35 @@ $('verbinden').onclick = async () => {
 };
 
 async function sende(daten) {
-  for (let i = 0; i < daten.length; i += BLOCK) {
-    const teil = daten.slice(i, i + BLOCK);
-    if (schreiben.writeValueWithResponse) await schreiben.writeValueWithResponse(teil);
-    else await schreiben.writeValue(teil);
-    $('fortschritt').value = Math.min(1, (i + BLOCK) / daten.length);
-  }
+  const t0 = Date.now(), gross = daten.length > 2000;
+  abbruch = false; $('stopp').hidden = !gross;
+  try {
+    for (let i = 0; i < daten.length; i += BLOCK) {
+      if (abbruch) throw new Error('abgebrochen');
+      const teil = daten.slice(i, i + BLOCK);
+      if (schreiben.writeValueWithResponse) await schreiben.writeValueWithResponse(teil);
+      else await schreiben.writeValue(teil);
+      const anteil = Math.min(1, (i + BLOCK) / daten.length);
+      $('fortschritt').value = anteil;
+      if (gross) $('status').textContent = 'Sende ... ' + Math.round(anteil * 100) + ' % (' + Math.round((Date.now() - t0) / 1000) + ' s)';
+    }
+    if (gross) log('Übertragung dauerte ' + Math.round((Date.now() - t0) / 1000) + ' s für ' + daten.length + ' Bytes');
+  } finally { $('stopp').hidden = true; }
 }
+$('stopp').onclick = () => { abbruch = true; };
+$('abfrage').onclick = async () => {
+  beschaeftigt = true; knoepfe();
+  try {
+    status('Frage Drucker ab ...');
+    await sende(Uint8Array.from([0x1b, 0x40]));
+    for (const q of [0x12, 0x11, 0x08, 0x07]) {
+      await sende(Uint8Array.from([0x1f, 0x11, q]));
+      await new Promise(res => setTimeout(res, 700));
+    }
+    status('Abfrage fertig. Antworten stehen im Protokoll. Keine Antwort heißt: Befehle werden nicht verstanden.');
+  } catch (e) { status('Fehler bei der Abfrage: ' + e.message); }
+  beschaeftigt = false; knoepfe();
+};
 
 // bits: gepackte Bildzeilen, 1 = schwarz
 function auftrag(bits, byteBreite, zeilen, staerke) {
