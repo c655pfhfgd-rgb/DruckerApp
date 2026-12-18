@@ -102,16 +102,19 @@ $('verbinden').onclick = async () => {
     const server = await geraet.gatt.connect();
     const dienst = await server.getPrimaryService(DIENST);
     const liste = await dienst.getCharacteristics();
-    liste.forEach(c => log('Kanal ' + c.uuid));
+    const eig = c => ['read', 'write', 'writeWithoutResponse', 'notify', 'indicate'].filter(k => c.properties && c.properties[k]).join('+');
+    liste.forEach(c => log('Kanal ' + c.uuid + ' (' + (eig(c) || 'Eigenschaften unbekannt') + ')'));
     const finde = e => liste.find(c => c.uuid.toLowerCase().endsWith(e));
-    const melden = finde('ff01');
-    if (melden) {
-      await melden.startNotifications();
-      melden.addEventListener('characteristicvaluechanged', ev => {
-        const v = ev.target.value;
-        const hex = [...new Uint8Array(v.buffer, v.byteOffset, v.byteLength)].map(b => b.toString(16).padStart(2, '0')).join(' ');
-        log('Drucker meldet: ' + hex + deute([...new Uint8Array(v.buffer, v.byteOffset, v.byteLength)]));
-      });
+    for (const c of liste) {
+      if (!(c.properties && (c.properties.notify || c.properties.indicate))) continue;
+      try {
+        await c.startNotifications();
+        c.addEventListener('characteristicvaluechanged', ev => {
+          const v = ev.target.value, b = [...new Uint8Array(v.buffer, v.byteOffset, v.byteLength)];
+          log('Meldung von ' + c.uuid.slice(-4) + ': ' + b.map(x => x.toString(16).padStart(2, '0')).join(' ') + deute(b));
+        });
+        log('Höre mit auf ' + c.uuid.slice(-4));
+      } catch (e) { log('Kein Mithören auf ' + c.uuid.slice(-4) + ': ' + e.message); }
     }
     schreiben = finde('ff02');
     status(schreiben ? 'Verbunden: ' + geraet.name : 'Druckkanal ff02 nicht gefunden');
@@ -126,7 +129,11 @@ async function sende(daten) {
     for (let i = 0; i < daten.length; i += BLOCK) {
       if (abbruch) throw new Error('abgebrochen');
       const teil = daten.slice(i, i + BLOCK);
-      if (schreiben.writeValueWithResponse) await schreiben.writeValueWithResponse(teil);
+      const ei = schreiben.properties || {};
+      if (ei.writeWithoutResponse && !ei.write && schreiben.writeValueWithoutResponse) {
+        await schreiben.writeValueWithoutResponse(teil);
+        await new Promise(res => setTimeout(res, 30));
+      } else if (schreiben.writeValueWithResponse) await schreiben.writeValueWithResponse(teil);
       else await schreiben.writeValue(teil);
       const anteil = Math.min(1, (i + BLOCK) / daten.length);
       $('fortschritt').value = anteil;
